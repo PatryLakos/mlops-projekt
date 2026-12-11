@@ -1,6 +1,7 @@
 fastapi
 uvicorn
 mlflow==3.14.0
-scikit-learn
+scikit-learn==1.9.1
 numpy
 pyyaml
+psycopg2-binary==2.9.10
