@@ -1,6 +1,6 @@
 numpy
 pandas
-scikit-learn
+scikit-learn==1.9.1
 matplotlib
 plotly
 optuna
@@ -13,3 +13,4 @@ pre-commit
 fastapi
 uvicorn
 pyyaml
+psycopg2-binary==2.9.10

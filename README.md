@@ -5,7 +5,7 @@
 
 Klasyfikacja nowotworów (Breast Cancer Wisconsin) – projekt rozwijany przez kolejne laboratoria:
 środowisko i DVC (lab 1), strojenie Optuną (lab 2), MLflow (lab 3), jakość kodu i automatyzacja (lab 4),
-REST API (lab 5), konteneryzacja i Docker Compose (lab 6).
+REST API (lab 5), konteneryzacja i Docker Compose (lab 6), rejestr obrazów, sekrety i historia predykcji w PostgreSQL (lab 7).
 
 ## Struktura
 
@@ -24,7 +24,8 @@ mlops-projekt/
 ├── src/
 │   ├── __init__.py
 │   ├── config.py             # lab 6 – wspólny odczyt config.yaml (+ MLFLOW_URI z env)
-│   ├── api.py                # lab 5 – FastAPI (/health, /predict)
+│   ├── api.py                # lab 5 – FastAPI (/health, /predict), lab 7 – /history
+│   ├── db.py                 # lab 7 – zapis/odczyt predykcji w PostgreSQL (JSONB)
 │   ├── data.py               # lab 4 – wczytywanie i podział danych
 │   ├── train.py              # lab 4 – trening finalny + rejestracja w MLflow
 │   ├── tune.py               # lab 4 – strojenie Optuna + MLflowCallback
@@ -35,12 +36,17 @@ mlops-projekt/
 │       compare_versions.py, tune_nested.py   # lab 3
 ├── tests/
 │   ├── __init__.py
-│   └── test_model.py         # lab 4 – 5 testów (3 z instrukcji + 2 własne)
+│   ├── test_model.py         # lab 4 – 5 testów (3 z instrukcji + 2 własne)
+│   └── test_api.py           # lab 7 – /predict i /history bez MLflow i bazy
+├── docker/
+│   ├── mlflow/Dockerfile     # lab 7 – obraz MLflow + psycopg2-binary
+│   └── postgres/01-mlflow-backend.sql  # lab 7 – osobna baza na metadane MLflow
+├── .env.example              # lab 7 – wymagane zmienne (bez wartości); .env jest w .gitignore
 ├── config.yaml               # lab 6 – konfiguracja API, treningu i strojenia
 ├── requirements-api.txt      # lab 6 – zależności uruchomieniowe API
 ├── .dockerignore             # lab 6
 ├── Dockerfile                # lab 6 – budowa wieloetapowa, użytkownik nieuprzywilejowany
-├── docker-compose.yml        # lab 6 – mlflow + api + db (PostgreSQL)
+├── docker-compose.yml        # lab 6/7 – mlflow (backend PostgreSQL) + api + db
 ├── Makefile
 ├── pyproject.toml            # konfiguracja ruff i pytest
 ├── .pre-commit-config.yaml
@@ -275,3 +281,112 @@ pyarrow) oraz obraz bazowy `python:3.12-slim`.
     kasuje bazę.
 11. **Brak `ports` w `db`.** Baza jest dostępna dla usług w sieci Compose, ale nie z zewnątrz
     komputera – mniejsza powierzchnia ataku (szczególnie przy haśle zapisanym jawnie w YAML).
+
+---
+
+## Laboratorium 7 – rejestr obrazów, sekrety, historia predykcji
+
+### Uruchomienie
+
+```bash
+cp .env.example .env          # uzupełnić POSTGRES_PASSWORD i DOCKERHUB_USER
+docker compose down -v        # tylko raz: wolumen postgres-data z lab 6 ma stare hasło
+docker compose up -d --build
+docker compose ps             # mlflow, db -> healthy
+```
+
+Po przełączeniu MLflow na PostgreSQL (zadanie samodzielne) nowy magazyn metadanych jest pusty,
+więc model trzeba raz zarejestrować ponownie, a następnie zrestartować API:
+
+```bash
+make train                                    # rejestruje breast_cancer v1 w nowym backendzie
+python -m src.set_alias                       # alias champion -> v1
+docker compose restart api
+```
+
+Hasło w `.env` nie powinno zawierać znaków `@ : / %` – trafia do adresów `postgresql://...`.
+
+### Ćwiczenia 2–3 – Docker Hub (na własnym komputerze, z własnym tokenem)
+
+```bash
+docker login -u <uzytkownik>                  # jako hasło: token dostępu, nie hasło konta
+docker tag projekt-api:0.2 <uzytkownik>/projekt-api:1.0
+docker tag projekt-api:0.2 <uzytkownik>/projekt-api:latest
+docker push <uzytkownik>/projekt-api:1.0
+docker push <uzytkownik>/projekt-api:latest   # "Layer already exists"
+docker rmi <uzytkownik>/projekt-api:1.0
+docker pull <uzytkownik>/projekt-api:1.0
+```
+
+W `docker-compose.yml` nazwa obrazu API to `${DOCKERHUB_USER:-student}/projekt-api:latest`,
+więc nazwa użytkownika pochodzi z `.env` i nie jest zaszyta w repozytorium.
+
+### Ćwiczenia 4–6 – co zostało zrobione
+
+- **Sekrety:** `POSTGRES_PASSWORD` tylko w `.env` (ignorowany przez Git), `.env.example` dokumentuje
+  wymagane zmienne, `docker-compose.yml` zawiera wyłącznie odwołania `${POSTGRES_PASSWORD}`.
+- **Zapis predykcji:** `src/db.py` (psycopg2), tabela `predykcje` (`id`, `utworzono`, `cechy JSONB`,
+  `wynik`) tworzona przy starcie API. API zapisuje każdą predykcję, gdy ustawiono `DATABASE_URL`;
+  bez niej (np. `make serve`) działa dalej, tylko bez historii.
+- **`GET /history?limit=N`** – ostatnie rekordy od najnowszego; bez bazy zwraca **503**.
+- **Test trwałości:** 3 predykcje → `docker compose down` → `up -d` → `/history` zwraca te same
+  3 rekordy (dane w wolumenie `postgres-data`).
+- `scikit-learn==1.9.1` przypięty w `requirements.txt` i `requirements-api.txt`, zgodnie z
+  `environment.yml` – obraz zbudowany z nowszą wersją (1.10) nie potrafił wczytać modelu
+  wytrenowanego w 1.9.1 (`TypeError` w `sklearn.tree._tree.Tree`).
+- Testy `tests/test_api.py`: 503 bez bazy, predykcja bez bazy, zapis do bazy, odczyt historii
+  (model i baza zastąpione atrapami, testy nie wymagają działającego układu).
+
+### Zadanie samodzielne 1 – MLflow na PostgreSQL
+
+- `docker/mlflow/Dockerfile` – obraz `ghcr.io/mlflow/mlflow:v3.14.0` + `psycopg2-binary==2.9.10`
+  (oficjalny obraz nie ma sterownika PostgreSQL); Compose buduje go jako `projekt-mlflow:3.14.0`.
+- `--backend-store-uri postgresql+psycopg2://mlflow:${POSTGRES_PASSWORD}@db:5432/mlflow_backend` –
+  jawny dialekt `+psycopg2`, bo SQLAlchemy 2.1 dla samego `postgresql://` szuka sterownika `psycopg` (v3).
+- **Osobna baza `mlflow_backend`** na tym samym serwerze, tworzona skryptem
+  `docker/postgres/01-mlflow-backend.sql` (montowanym do `/docker-entrypoint-initdb.d`). Metadane MLflow
+  (kilkadziesiąt tabel zarządzanych migracjami Alembic) nie mieszają się z tabelą `predykcje` aplikacji,
+  każdą bazę można niezależnie archiwizować, czyścić lub przenieść. Skrypt, tak jak zmienne `POSTGRES_*`,
+  wykonuje się tylko przy inicjalizacji pustego wolumenu.
+- Artefakty bez zmian: `--artifacts-destination /mlflow/artifacts` na wolumenie `mlflow-data` z lab 3
+  (serwer pośredniczy w artefaktach, więc to odpowiednik `--default-artifact-root` w trybie proxy).
+- `mlflow` zależy od `db` (`service_healthy`), `--allowed-hosts` zawiera `mlflow:*`.
+
+Weryfikacja: rejestracja modelu (`make train`) → `docker compose down` → `up -d` → model
+`breast_cancer` i przebieg nadal widoczne w UI, a
+
+```bash
+docker compose exec db psql -U mlflow -d mlflow_backend -c "\dt"
+```
+
+wyświetla tabele MLflow (`experiments`, `runs`, `registered_models`, `model_versions`, …).
+
+### Pytania pomocnicze
+
+1. **Lokalny magazyn vs rejestr.** Magazyn demona to obrazy na danym komputerze (`docker images`),
+   rejestr (Docker Hub, GHCR) to zdalna usługa do ich dystrybucji. Między nimi obrazy przenoszą
+   `docker push` (lokalnie → rejestr) i `docker pull` (rejestr → lokalnie).
+2. **`docker tag` jest natychmiastowy**, bo nie kopiuje warstw – dodaje tylko nową nazwę wskazującą
+   ten sam identyfikator (zestaw warstw) obrazu.
+3. **`latest` bywa zawodny** – to ruchomy wskaźnik na ostatnią publikację, nie wersja. Ta sama nazwa
+   w różnych chwilach oznacza różne obrazy, więc wdrożenie nie jest powtarzalne, a cofnięcie zmiany
+   i ustalenie, co działa na produkcji, jest trudne. Do wdrożeń – konkretny znacznik (`1.0`) lub digest.
+4. **Token zamiast hasła:** (1) ograniczony zakres uprawnień (np. tylko Read & Write do rejestru,
+   bez zarządzania kontem), (2) można go w każdej chwili unieważnić osobno dla jednego urządzenia
+   lub CI bez zmiany hasła konta (a hasło nie trafia do konfiguracji klienta Docker).
+5. **`.env.example`** – wersjonowana dokumentacja wymaganych zmiennych (nazwy bez wartości). Nowa
+   osoba kopiuje go jako `.env` i uzupełnia; bez niego nie wiadomo, jakie sekrety trzeba podać.
+6. **Zmiana `POSTGRES_PASSWORD` nie działa na istniejącej bazie**, bo zmienne `POSTGRES_*` są czytane
+   tylko przy pierwszej inicjalizacji pustego katalogu danych. Hasło żyje w samym klastrze – zmienia
+   się je SQL-em (`ALTER USER`) albo inicjalizuje bazę od nowa (`down -v`).
+7. **`down` vs `down -v`.** `down` usuwa kontenery i sieć, `down -v` dodatkowo wolumeny zadeklarowane
+   w pliku (`postgres-data`). `mlflow-data` jest `external: true` – Compose go nie utworzył i nie
+   zarządza jego cyklem życia, więc go nie usuwa.
+8. **Host `db`** – Compose tworzy sieć układu z wbudowanym serwerem DNS, który rozwiązuje nazwy usług
+   (`db`, `mlflow`) na adresy IP ich kontenerów.
+9. **JSONB zamiast kolumn** – schemat tabeli nie zależy od liczby i nazw cech modelu, ten sam kod
+   obsłuży inny zbiór danych lub nową wersję modelu bez migracji; JSONB nadal da się indeksować
+   i odpytywać w SQL.
+10. **Brak `DATABASE_URL` nie blokuje predykcji**, bo podstawową funkcją API jest serwowanie modelu,
+    a historia jest dodatkiem (np. lokalnie `make serve`, testy). `/history` zwraca wtedy
+    **503 Service Unavailable**.
